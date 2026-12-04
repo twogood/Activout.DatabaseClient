@@ -113,7 +113,7 @@ For other gateways, use `AddDatabaseClient<TDao>(gatewayFactory)` from
 ### libSQL (Bunny Database, Turso)
 
 `DapperGateway` cannot talk to the libSQL provider. Use `LibSqlGateway` from the `Activout.DatabaseClient.LibSql`
-package instead. Tests can use an in-memory libSQL database (`Data Source=:memory:`):
+package instead:
 
 ```C#
 SqliteTypeHandlers.Register();
@@ -122,7 +122,9 @@ builder.Services.AddDatabaseClient<IOrdersDao>(sp => new LibSqlGateway(sp.GetReq
 ```
 
 `SqliteTypeHandlers.Register()` applies to every Dapper query in the process, including any `DapperGateway`: text
-`DateTime` values without an offset are then read as UTC. See the [package README](Activout.DatabaseClient.LibSql/README.md).
+`DateTime` values without an offset are then read as UTC. A local libSQL database, such as an in-memory one for tests,
+needs more setup when it has one connection per scope; see the
+[package README](Activout.DatabaseClient.LibSql/README.md).
 
 ## Collaborate
 This project is still under development - participation welcome!
