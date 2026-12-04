@@ -81,6 +81,9 @@ public interface IThingDao : IWithTransactions
 
     [SqlQuery("SELECT 'first' AS name, 'second' AS name")]
     Task<Thing?> DuplicateColumnNames();
+
+    [SqlQuery("INSERT INTO thing (id, name, created_at, active, colour) VALUES (@id, @name, '', 0, 'Red') RETURNING name")]
+    Task<string?> InsertReturningName([Bind("id")] Guid id, [Bind("name")] string name);
 }
 
 public class LibSqlGatewayTest
@@ -188,5 +191,42 @@ public class LibSqlGatewayTest
 
         Assert.Equal(Colour.Green, await _dao.FirstColour());
         Assert.Equal([Colour.Green, Colour.Red], await _dao.Colours());
+    }
+
+    [Fact]
+    public async Task InsertReturningIsASqlQuery()
+    {
+        await _dao.CreateTable();
+        Assert.Equal("a", await _dao.InsertReturningName(Guid.NewGuid(), "a"));
+    }
+
+    // The setup the README recommends for tests: a named in-memory database shared by one connection per scope.
+    [Fact]
+    public async Task ConnectionsShareANamedInMemoryDatabaseAndWaitForEachOtherToWrite()
+    {
+        var connectionString = $"Data Source=file:/test-{Guid.NewGuid():N}?vfs=memdb";
+        using var keepAlive = OpenWithBusyTimeout(connectionString);
+        await Dao(keepAlive).CreateTable();
+
+        await Task.WhenAll(Enumerable.Range(0, 50).Select(i => Task.Run(async () =>
+        {
+            using var connection = OpenWithBusyTimeout(connectionString);
+            await Dao(connection).Insert(Guid.NewGuid(), $"{i}", DateTime.UtcNow, null, null, false, Colour.Red);
+        })));
+
+        Assert.Equal(50, await Dao(keepAlive).Count());
+    }
+
+    private static IThingDao Dao(LibSQLConnection connection) =>
+        new DatabaseClientBuilder().With(new LibSqlGateway(connection)).Build<IThingDao>();
+
+    private static LibSQLConnection OpenWithBusyTimeout(string connectionString)
+    {
+        var connection = new LibSQLConnection(connectionString);
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "PRAGMA busy_timeout = 5000";
+        command.ExecuteScalar();
+        return connection;
     }
 }

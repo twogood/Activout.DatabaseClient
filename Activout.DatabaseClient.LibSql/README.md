@@ -3,11 +3,11 @@
 An `IDatabaseGateway` for [libSQL](https://github.com/tursodatabase/libsql) databases such as
 [Bunny Database](https://bunny.net/database/) and Turso, built on
 [Nelknet.LibSQL.Data](https://www.nuget.org/packages/Nelknet.LibSQL.Data). Nelknet bundles the libSQL engine, so tests
-can use an in-memory database (`Data Source=:memory:`) with the same provider as production.
+can use an in-memory database with the same provider as production (see [Local databases](#local-databases)).
 
 ```C#
 SqliteTypeHandlers.Register(); // once at startup, so Guid and DateTime can be read back
-var connection = new LibSQLConnection(connectionString); // "Data Source=:memory:" in tests
+var connection = new LibSQLConnection(connectionString);
 var userDao = new DatabaseClientBuilder()
     .With(new LibSqlGateway(connection))
     .Build<IUserDao>();
@@ -22,3 +22,38 @@ Values are stored in SQLite-friendly forms: `Guid` as text, `DateTime` as UTC te
 `SqliteTypeHandlers` (from `Activout.DatabaseClient.Dapper`) lets Dapper read `Guid` and `DateTime` values stored as
 text. Dapper's type handlers are global, so it also applies to any `DapperGateway` in the process: values stored as
 text are parsed, and native `Guid` and `DateTime` values from other databases are returned unchanged.
+
+A statement that returns rows, such as `INSERT ... RETURNING`, must be a `[SqlQuery]`. As a `[SqlUpdate]` it fails
+with `libSQL error 2`.
+
+## Local databases
+
+A remote database (Bunny Database, Turso) needs no extra setup. A local file or in-memory database, as used in tests,
+does when the application opens more than one connection, for example one per dependency injection scope:
+
+- `Data Source=:memory:` gives each connection its own empty database. Use a named in-memory database instead,
+  `Data Source=file:/<name>?vfs=memdb`, and keep one connection to it open for as long as it is needed: it is dropped
+  when the last connection closes. Give each test run its own name.
+- Set `PRAGMA busy_timeout` on every connection. Without it, a write that meets another connection's write fails at
+  once with `libSQL error 2` instead of waiting. Run the pragma with `ExecuteScalar`: it returns a row, and
+  `ExecuteNonQuery` leaves the statement open and blocks other connections' writes.
+- Shared cache (`cache=shared`) is not needed and does not replace the busy timeout.
+
+```C#
+static LibSQLConnection OpenLocal(string connectionString)
+{
+    var connection = new LibSQLConnection(connectionString);
+    connection.Open();
+    using var command = connection.CreateCommand();
+    command.CommandText = "PRAGMA busy_timeout = 5000";
+    command.ExecuteScalar();
+    return connection;
+}
+
+// Tests: one database per test run, kept alive by one connection
+var connectionString = $"Data Source=file:/test-{Guid.NewGuid():N}?vfs=memdb";
+using var keepAlive = OpenLocal(connectionString);
+services.AddScoped<DbConnection>(_ => OpenLocal(connectionString));
+```
+
+This was found with Nelknet.LibSQL.Data 0.2.13.
