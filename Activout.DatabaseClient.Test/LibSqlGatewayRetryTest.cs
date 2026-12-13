@@ -1,0 +1,165 @@
+using System;
+using System.Collections.Generic;
+using System.Data;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Activout.DatabaseClient.LibSql;
+using Nelknet.LibSQL.Data;
+using Nelknet.LibSQL.Data.Exceptions;
+using Nelknet.LibSQL.Data.Http;
+using Xunit;
+
+namespace Activout.DatabaseClient.Test;
+
+/// <summary>The real provider against a scripted server. Opening a connection sends "SELECT 1".</summary>
+public sealed class LibSqlGatewayRetryTest : IDisposable
+{
+    private const string Update = "UPDATE thing SET n = 5";
+    private const string Select = "SELECT n FROM thing";
+    private static readonly TimeSpan[] TwoRetries = [TimeSpan.Zero, TimeSpan.Zero];
+
+    private readonly Server _server = new();
+    private readonly HttpClient _http;
+    private readonly LibSQLConnection _connection;
+
+    public LibSqlGatewayRetryTest()
+    {
+        _http = new HttpClient(_server);
+        _connection = new LibSQLConnection("Data Source=https://db.test", _http);
+    }
+
+    public void Dispose()
+    {
+        _connection.Dispose();
+        _http.Dispose();
+    }
+
+    private sealed class Server : HttpMessageHandler
+    {
+        public Queue<Func<HttpResponseMessage>> Replies { get; } = new();
+        public List<string> Requests { get; } = [];
+        public int Count(string text) => Requests.Count(r => r.Contains(text));
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Requests.Add(await request.Content!.ReadAsStringAsync(ct));
+            return Replies.TryDequeue(out var reply) ? reply() : Ok();
+        }
+    }
+
+    private static HttpResponseMessage Ok() => new(HttpStatusCode.OK)
+    {
+        Content = new StringContent(
+            """
+            {"baton":"stream","base_url":null,"results":[{"type":"ok","response":{"type":"execute","result":{
+              "cols":[{"name":"n","decltype":null}],"rows":[[{"type":"integer","value":"7"}]],
+              "affected_row_count":3,"last_insert_rowid":null}}}]}
+            """, Encoding.UTF8, "application/json"),
+    };
+
+    private static HttpResponseMessage Status(int code) => new((HttpStatusCode)code) { Content = new StringContent("") };
+    private static HttpResponseMessage Misdirected() => Status(421);
+    private static HttpResponseMessage Unavailable() => Status(503);
+    private static HttpResponseMessage Lost() => throw new HttpRequestException("connection reset");
+
+    private LibSqlGateway Gateway(params Func<HttpResponseMessage>[] replies)
+    {
+        foreach (var reply in replies) _server.Replies.Enqueue(reply);
+        return new LibSqlGateway(_connection, TwoRetries);
+    }
+
+    private static SqlStatement Statement(string sql) => new() { Sql = sql, EffectiveType = typeof(long) };
+
+    [Fact]
+    public async Task OpeningIsRetriedForAnyStatement()
+    {
+        Assert.Equal(3, await Gateway(Lost, Unavailable).ExecuteAsync(Statement(Update)));
+        Assert.Equal(1, _server.Count(Update));
+    }
+
+    [Fact]
+    public async Task OpeningFailsAfterTheLastRetry()
+    {
+        var gateway = Gateway(Lost, Lost, Lost);
+        await Assert.ThrowsAsync<LibSQLConnectionException>(() => gateway.ExecuteAsync(Statement(Update)));
+        Assert.Equal(3, _server.Requests.Count);
+    }
+
+    [Fact]
+    public async Task MisdirectedRequestIsRepeatedOnANewStream()
+    {
+        Assert.Equal(3, await Gateway(Ok, Misdirected).ExecuteAsync(Statement(Update)));
+        Assert.Equal(2, _server.Count(Update));
+        Assert.Contains("\"stream\"", _server.Requests[1]);
+        Assert.DoesNotContain("\"stream\"", _server.Requests[2]);
+    }
+
+    [Fact]
+    public async Task OpeningAndSendingShareTheRetries()
+    {
+        var gateway = Gateway(Lost, Ok, Misdirected, Ok, Misdirected);
+        var e = await Assert.ThrowsAsync<LibSQLHttpException>(() => gateway.ExecuteAsync(Statement(Update)));
+        Assert.Equal(421, e.StatusCode);
+        Assert.Equal(2, _server.Count(Update));
+    }
+
+    [Fact]
+    public async Task SelectIsRepeatedWhenTheConnectionIsLost()
+    {
+        Assert.Equal(7L, await Gateway(Ok, Lost).QueryFirstOrDefaultAsync(Statement(Select)));
+        Assert.Equal(2, _server.Count(Select));
+    }
+
+    [Theory]
+    [InlineData(Update)]
+    [InlineData("INSERT INTO thing (n) VALUES (1) RETURNING n")]
+    [InlineData("WITH x AS (SELECT 1) DELETE FROM thing")]
+    [InlineData("SELECT 1; DELETE FROM thing")]
+    [InlineData("SELECT last_insert_rowid()")]
+    public async Task StatementThatMayHaveRunIsNotRepeated(string sql)
+    {
+        var gateway = Gateway(Ok, Lost);
+        await Assert.ThrowsAsync<LibSQLConnectionException>(() => gateway.QueryAsync(Statement(sql)));
+        Assert.Equal(2, _server.Requests.Count);
+    }
+
+    [Fact]
+    public async Task OtherServerErrorsAreNotRetried()
+    {
+        var gateway = Gateway(Ok, Unavailable);
+        await Assert.ThrowsAsync<LibSQLHttpException>(() => gateway.QueryAsync(Statement(Select)));
+        Assert.Equal(2, _server.Requests.Count);
+    }
+
+    [Fact]
+    public async Task NothingIsRetriedDuringATransactionEvenIfItIsNotPassedAlong()
+    {
+        var gateway = Gateway(Lost); // Opening for the transaction is retried.
+        using (var transaction = gateway.BeginTransaction(IsolationLevel.Unspecified))
+        {
+            _server.Replies.Enqueue(Misdirected);
+            // Another gateway on the same connection is in the same transaction.
+            var other = new LibSqlGateway(_connection, TwoRetries);
+            await Assert.ThrowsAsync<LibSQLHttpException>(() => other.ExecuteAsync(Statement(Update)));
+            Assert.Equal(1, _server.Count(Update));
+            Assert.Equal(ConnectionState.Open, _connection.State);
+            transaction.Commit();
+        }
+
+        _server.Replies.Enqueue(Misdirected);
+        Assert.Equal(3, await gateway.ExecuteAsync(Statement(Update)));
+    }
+
+    [Fact]
+    public async Task RetriesCanBeTurnedOff()
+    {
+        _server.Replies.Enqueue(Lost);
+        var gateway = new LibSqlGateway(_connection, []);
+        await Assert.ThrowsAsync<LibSQLConnectionException>(() => gateway.ExecuteAsync(Statement(Update)));
+        Assert.Single(_server.Requests);
+    }
+}
