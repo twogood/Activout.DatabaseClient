@@ -155,6 +155,22 @@ public sealed class LibSqlGatewayRetryTest : IDisposable
     }
 
     [Fact]
+    public async Task StatementIsNotRepeatedInATransactionBegunDuringTheDelay()
+    {
+        _server.Replies.Enqueue(Ok);
+        _server.Replies.Enqueue(Misdirected);
+        var result = new LibSqlGateway(_connection, [TimeSpan.FromSeconds(1)]).ExecuteAsync(Statement(Update));
+        Assert.True(SpinWait.SpinUntil(
+            () => _server.Count(Update) == 1 && _connection.State == ConnectionState.Closed, 900));
+
+        using var transaction = Gateway().BeginTransaction(IsolationLevel.Unspecified);
+        var e = await Assert.ThrowsAsync<LibSQLHttpException>(() => result);
+        Assert.Equal(421, e.StatusCode);
+        Assert.Equal(1, _server.Count(Update));
+        Assert.Equal(ConnectionState.Open, _connection.State);
+    }
+
+    [Fact]
     public async Task RetriesCanBeTurnedOff()
     {
         _server.Replies.Enqueue(Lost);

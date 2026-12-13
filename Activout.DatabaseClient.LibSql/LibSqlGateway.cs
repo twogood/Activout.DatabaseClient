@@ -122,9 +122,10 @@ public class LibSqlGateway : IDatabaseGateway
             {
                 // The provider ties a connection to one stream on the server; only a new connection gets a new one.
                 if (opened) await _connection.CloseAsync().ConfigureAwait(false);
+                await Task.Delay(_retryDelays[attempt]).ConfigureAwait(false);
+                // Another gateway may have begun a transaction on the connection in the meantime.
+                if (InTransaction(statement)) throw;
             }
-
-            await Task.Delay(_retryDelays[attempt]).ConfigureAwait(false);
         }
     }
 
