@@ -50,7 +50,8 @@ jobs:
             artifacts/*.snupkg
           if-no-files-found: error
 
-      # Keyless Sigstore provenance; verify with: gh attestation verify <file>.nupkg -R twogood/Activout.DatabaseClient
+      # Keyless Sigstore provenance; verify a GitHub release file with: gh attestation verify <file> -R twogood/Activout.DatabaseClient
+      # NuGet.org adds its own signature to the .nupkg, which changes the hash: see "Verifying packages" in README.md.
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v4
         with:
