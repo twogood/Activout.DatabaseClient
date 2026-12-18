@@ -26,6 +26,30 @@ text are parsed, and native `Guid` and `DateTime` values from other databases ar
 A statement that returns rows, such as `INSERT ... RETURNING`, must be a `[SqlQuery]`. As a `[SqlUpdate]` it fails
 with `libSQL error 2`.
 
+## Retries
+
+Short interruptions of a remote database are retried on a new connection, twice by default: after 200 ms and 1 s. Only
+failures that cannot apply a write twice are retried:
+
+| Failure | `SELECT` | Other statements |
+| --- | --- | --- |
+| The connection cannot be opened | retried | retried |
+| The server answers 421 Misdirected Request | retried | retried |
+| The connection is lost after the statement was sent | retried | not retried |
+| Anything else, such as a timeout or an SQL error | not retried | not retried |
+
+`SELECT` means a single statement that starts with that word; `WITH` and `INSERT ... RETURNING` count as other
+statements. Nothing is retried during a transaction. Once the connection is open, statements that use
+`last_insert_rowid()` or `changes()` are not retried either, as a new connection would give another answer. Begin
+transactions through the gateway (`IWithTransactions`) and not directly on the connection, or it cannot know about them.
+
+The provider waits up to 10 s for a connection to open, so with the default retries it can take about 30 s before an
+unresponsive database gives an error. Pass your own delays to change this, or an empty list to turn retries off:
+
+```C#
+new LibSqlGateway(connection, retryDelays: [])
+```
+
 ## Local databases
 
 A remote database (Bunny Database, Turso) needs no extra setup. A local file or in-memory database, as used in tests,
