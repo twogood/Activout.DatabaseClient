@@ -174,7 +174,7 @@ public sealed class LibSqlGatewayRetryTest : IDisposable
     {
         _server.Replies.Enqueue(Ok);
         _server.Replies.Enqueue(Misdirected);
-        var result = new LibSqlGateway(_connection, [TimeSpan.FromSeconds(1)]).ExecuteAsync(Statement(Update));
+        var result = new LibSqlGateway(_connection, [TimeSpan.FromSeconds(1)], _log).ExecuteAsync(Statement(Update));
         Assert.True(SpinWait.SpinUntil(
             () => _server.Count(Update) == 1 && _connection.State == ConnectionState.Closed, 900));
 
@@ -183,6 +183,8 @@ public sealed class LibSqlGatewayRetryTest : IDisposable
         Assert.Equal(421, e.StatusCode);
         Assert.Equal(1, _server.Count(Update));
         Assert.Equal(ConnectionState.Open, _connection.State);
+        Assert.EndsWith("not retried: a transaction began on the connection during the delay",
+            Assert.Single(_log.At(LogLevel.Error)));
     }
 
     [Fact]
@@ -248,5 +250,30 @@ public sealed class LibSqlGatewayRetryTest : IDisposable
     {
         using var transaction = Gateway(Lost).BeginTransaction(IsolationLevel.Unspecified);
         Assert.Contains("attempt 1 of 3, retrying", Assert.Single(_log.At(LogLevel.Warning)));
+    }
+
+    private sealed class ThrowingLogger : ILogger
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) => throw new InvalidOperationException("logger broke");
+    }
+
+    [Fact]
+    public async Task ALoggerThatThrowsChangesNothing()
+    {
+        _server.Replies.Enqueue(Lost);
+        _server.Replies.Enqueue(Ok);
+        _server.Replies.Enqueue(Misdirected);
+        var gateway = new LibSqlGateway(_connection, TwoRetries, new ThrowingLogger());
+        Assert.Equal(3, await gateway.ExecuteAsync(Statement(Update)));
+        Assert.Equal(2, _server.Count(Update));
+
+        _connection.Close();
+        _server.Replies.Enqueue(Lost);
+        using var transaction = gateway.BeginTransaction(IsolationLevel.Unspecified);
+        Assert.Equal(ConnectionState.Open, _connection.State);
     }
 }

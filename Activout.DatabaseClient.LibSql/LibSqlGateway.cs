@@ -159,12 +159,19 @@ public class LibSqlGateway : IDatabaseGateway
                 if (opened) await _connection.CloseAsync().ConfigureAwait(false);
                 await Task.Delay(_retryDelays[attempt]).ConfigureAwait(false);
                 // Another gateway may have begun a transaction on the connection in the meantime.
-                if (InTransaction(statement)) throw;
+                if (InTransaction(statement))
+                {
+                    Log(() => _logger.LogError(e,
+                        "{What} failed on attempt {Attempt} of {Attempts}, not retried: a transaction began on the connection during the delay",
+                        opened ? "A statement on the libSQL connection" : "Opening the libSQL connection",
+                        attempt + 1, _retryDelays.Count + 1));
+                    throw;
+                }
             }
         }
     }
 
-    private void LogOpened(long started)
+    private void LogOpened(long started) => Log(() =>
     {
         var elapsed = Stopwatch.GetElapsedTime(started);
         if (elapsed >= SlowOpen)
@@ -178,6 +185,19 @@ public class LibSqlGateway : IDatabaseGateway
         {
             _logger.LogDebug("Opened the libSQL connection in {ElapsedMs} ms", (long)elapsed.TotalMilliseconds);
         }
+    });
+
+    // Diagnostics must not change the outcome: a logger that throws in an exception filter would cancel a retry.
+    private static void Log(Action log)
+    {
+        try
+        {
+            log();
+        }
+        catch (Exception)
+        {
+            // Nowhere left to report it.
+        }
     }
 
     // Decides whether to retry a failure, and logs it if it was an interruption rather than, say, an SQL error. The
@@ -189,19 +209,22 @@ public class LibSqlGateway : IDatabaseGateway
             : !InTransaction(statement) && RetryPolicy.CanRetry(e, opened, statement.Sql));
         if (!RetryPolicy.IsInterruption(e, opened)) return retry;
 
-        ThreadPool.GetMinThreads(out var minThreads, out _);
-        var what = opened ? "A statement on the libSQL connection" : "Opening the libSQL connection";
-        var elapsedMs = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
-        if (retry)
-            _logger.LogWarning(e,
-                "{What} failed after {ElapsedMs} ms on attempt {Attempt} of {Attempts}, retrying in {DelayMs} ms (thread pool: {ThreadCount} threads, minimum {MinThreads}, {QueuedItems} queued)",
-                what, elapsedMs, attempt + 1, _retryDelays.Count + 1, (long)_retryDelays[attempt].TotalMilliseconds,
-                ThreadPool.ThreadCount, minThreads, ThreadPool.PendingWorkItemCount);
-        else
-            _logger.LogError(e,
-                "{What} failed after {ElapsedMs} ms on attempt {Attempt} of {Attempts}, not retried (thread pool: {ThreadCount} threads, minimum {MinThreads}, {QueuedItems} queued)",
-                what, elapsedMs, attempt + 1, _retryDelays.Count + 1,
-                ThreadPool.ThreadCount, minThreads, ThreadPool.PendingWorkItemCount);
+        Log(() =>
+        {
+            ThreadPool.GetMinThreads(out var minThreads, out _);
+            var what = opened ? "A statement on the libSQL connection" : "Opening the libSQL connection";
+            var elapsedMs = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            if (retry)
+                _logger.LogWarning(e,
+                    "{What} failed after {ElapsedMs} ms on attempt {Attempt} of {Attempts}, retrying in {DelayMs} ms (thread pool: {ThreadCount} threads, minimum {MinThreads}, {QueuedItems} queued)",
+                    what, elapsedMs, attempt + 1, _retryDelays.Count + 1, (long)_retryDelays[attempt].TotalMilliseconds,
+                    ThreadPool.ThreadCount, minThreads, ThreadPool.PendingWorkItemCount);
+            else
+                _logger.LogError(e,
+                    "{What} failed after {ElapsedMs} ms on attempt {Attempt} of {Attempts}, not retried (thread pool: {ThreadCount} threads, minimum {MinThreads}, {QueuedItems} queued)",
+                    what, elapsedMs, attempt + 1, _retryDelays.Count + 1,
+                    ThreadPool.ThreadCount, minThreads, ThreadPool.PendingWorkItemCount);
+        });
         return retry;
     }
 
