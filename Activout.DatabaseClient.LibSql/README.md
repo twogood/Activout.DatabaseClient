@@ -50,6 +50,25 @@ unresponsive database gives an error. Pass your own delays to change this, or an
 new LibSqlGateway(connection, retryDelays: [])
 ```
 
+## Logging
+
+Pass a logger to see interruptions:
+
+```C#
+new LibSqlGateway(connection, loggerFactory.CreateLogger<LibSqlGateway>())
+```
+
+| Event | Level |
+| --- | --- |
+| A failed attempt that will be retried | Warning |
+| A failed attempt that will not be retried, such as the last one | Error |
+| An open that takes 1 s or more | Warning |
+| Any other open | Debug |
+
+Failures are logged only when the connection or the server failed; an SQL error is left to the caller. Each entry
+gives the time the attempt took, its number, and the thread pool's size, minimum and queue length: the provider blocks
+a thread while it opens a connection, so a starved thread pool shows up as slow or failed opens.
+
 ## Local databases
 
 A remote database (Bunny Database, Turso) needs no extra setup. A local file or in-memory database, as used in tests,

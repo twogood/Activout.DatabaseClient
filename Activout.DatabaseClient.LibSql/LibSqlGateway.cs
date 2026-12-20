@@ -2,12 +2,15 @@ using System;
 using System.Collections.Generic;
 using System.Data;
 using System.Data.Common;
+using System.Diagnostics;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Activout.DatabaseClient.Dapper;
 using Dapper;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Nelknet.LibSQL.Data;
 using Nelknet.LibSQL.Data.Exceptions;
 
@@ -27,16 +30,23 @@ namespace Activout.DatabaseClient.LibSql;
 /// twice: when the connection could not be opened, when the server refused the request with 421 Misdirected Request,
 /// and when the connection was lost during a single SELECT. Nothing is retried during a transaction.
 /// </para>
+/// <para>
+/// Given a logger, the gateway logs each failed attempt with how long it took and how busy the thread pool was, since
+/// the provider blocks a thread while it opens a connection. It also logs opens that take a second or more, and every
+/// open at Debug level.
+/// </para>
 /// </remarks>
 public class LibSqlGateway : IDatabaseGateway
 {
     private static readonly TimeSpan[] DefaultRetryDelays = [TimeSpan.FromMilliseconds(200), TimeSpan.FromSeconds(1)];
+    private static readonly TimeSpan SlowOpen = TimeSpan.FromSeconds(1);
 
     // By connection, because several gateways can share one and a retry replaces it for all of them.
     private static readonly ConditionalWeakTable<DbConnection, DbTransaction> Transactions = new();
 
     private readonly DbConnection _connection;
     private readonly IReadOnlyList<TimeSpan> _retryDelays;
+    private readonly ILogger _logger;
 
     /// <summary>Creates the gateway. The connection is opened when first used.</summary>
     /// <param name="connection">A libSQL connection. Use <c>Data Source=:memory:</c> in tests.</param>
@@ -50,11 +60,29 @@ public class LibSqlGateway : IDatabaseGateway
     /// How long to wait before each retry; their number is the number of retries. Empty turns retries off. The default
     /// is 200 ms and 1 s.
     /// </param>
-    public LibSqlGateway(DbConnection connection, IReadOnlyList<TimeSpan> retryDelays)
+    public LibSqlGateway(DbConnection connection, IReadOnlyList<TimeSpan> retryDelays) : this(connection, retryDelays, null)
+    {
+    }
+
+    /// <summary>Creates the gateway with a logger. The connection is opened when first used.</summary>
+    /// <param name="connection">A libSQL connection. Use <c>Data Source=:memory:</c> in tests.</param>
+    /// <param name="logger">Where to log slow opens, failures and retries.</param>
+    public LibSqlGateway(DbConnection connection, ILogger logger) : this(connection, DefaultRetryDelays, logger)
+    {
+    }
+
+    /// <summary>Creates the gateway with its own retry delays and a logger. The connection is opened when first used.</summary>
+    /// <param name="connection">A libSQL connection. Use <c>Data Source=:memory:</c> in tests.</param>
+    /// <param name="retryDelays">
+    /// How long to wait before each retry; their number is the number of retries. Empty turns retries off.
+    /// </param>
+    /// <param name="logger">Where to log slow opens, failures and retries; null logs nothing.</param>
+    public LibSqlGateway(DbConnection connection, IReadOnlyList<TimeSpan> retryDelays, ILogger? logger)
     {
         ArgumentNullException.ThrowIfNull(retryDelays);
         _connection = connection;
         _retryDelays = retryDelays;
+        _logger = logger ?? NullLogger.Instance;
     }
 
     /// <inheritdoc />
@@ -62,11 +90,13 @@ public class LibSqlGateway : IDatabaseGateway
     {
         for (var attempt = 0; _connection.State != ConnectionState.Open; attempt++)
         {
+            var started = Stopwatch.GetTimestamp();
             try
             {
                 _connection.Open();
+                LogOpened(started);
             }
-            catch (LibSQLConnectionException) when (attempt < _retryDelays.Count)
+            catch (LibSQLConnectionException e) when (Retry(e, opened: false, started, attempt, statement: null))
             {
                 Thread.Sleep(_retryDelays[attempt]);
             }
@@ -111,22 +141,91 @@ public class LibSqlGateway : IDatabaseGateway
         for (var attempt = 0;; attempt++)
         {
             var opened = _connection.State == ConnectionState.Open;
+            var started = Stopwatch.GetTimestamp();
             try
             {
-                if (!opened) await _connection.OpenAsync().ConfigureAwait(false);
+                if (!opened)
+                {
+                    await _connection.OpenAsync().ConfigureAwait(false);
+                    LogOpened(started);
+                }
+
                 opened = true;
                 return await action().ConfigureAwait(false);
             }
-            catch (LibSQLException e) when (attempt < _retryDelays.Count && !InTransaction(statement) &&
-                                            RetryPolicy.CanRetry(e, opened, statement.Sql))
+            catch (LibSQLException e) when (Retry(e, opened, started, attempt, statement))
             {
                 // The provider ties a connection to one stream on the server; only a new connection gets a new one.
                 if (opened) await _connection.CloseAsync().ConfigureAwait(false);
                 await Task.Delay(_retryDelays[attempt]).ConfigureAwait(false);
                 // Another gateway may have begun a transaction on the connection in the meantime.
-                if (InTransaction(statement)) throw;
+                if (InTransaction(statement))
+                {
+                    Log(() => _logger.LogError(e,
+                        "{What} failed on attempt {Attempt} of {Attempts}, not retried: a transaction began on the connection during the delay",
+                        opened ? "A statement on the libSQL connection" : "Opening the libSQL connection",
+                        attempt + 1, _retryDelays.Count + 1));
+                    throw;
+                }
             }
         }
+    }
+
+    private void LogOpened(long started) => Log(() =>
+    {
+        var elapsed = Stopwatch.GetElapsedTime(started);
+        if (elapsed >= SlowOpen)
+        {
+            ThreadPool.GetMinThreads(out var minThreads, out _);
+            _logger.LogWarning(
+                "Opening the libSQL connection took {ElapsedMs} ms (thread pool: {ThreadCount} threads, minimum {MinThreads}, {QueuedItems} queued)",
+                (long)elapsed.TotalMilliseconds, ThreadPool.ThreadCount, minThreads, ThreadPool.PendingWorkItemCount);
+        }
+        else
+        {
+            _logger.LogDebug("Opened the libSQL connection in {ElapsedMs} ms", (long)elapsed.TotalMilliseconds);
+        }
+    });
+
+    // Diagnostics must not change the outcome: a logger that throws in an exception filter would cancel a retry.
+    private static void Log(Action log)
+    {
+        try
+        {
+            log();
+        }
+        catch (Exception)
+        {
+            // Nowhere left to report it.
+        }
+    }
+
+    // Decides whether to retry a failure, and logs it if it was an interruption rather than, say, an SQL error. The
+    // statement is null when beginning a transaction.
+    private bool Retry(LibSQLException e, bool opened, long started, int attempt, SqlStatement? statement)
+    {
+        var retry = attempt < _retryDelays.Count && (statement is null
+            ? e is LibSQLConnectionException
+            : !InTransaction(statement) && RetryPolicy.CanRetry(e, opened, statement.Sql));
+        if (!RetryPolicy.IsInterruption(e, opened)) return retry;
+
+        Log(() =>
+        {
+            ThreadPool.GetMinThreads(out var minThreads, out _);
+            var what = opened ? "A statement on the libSQL connection" : "Opening the libSQL connection";
+            var elapsedMs = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            if (retry)
+                _logger.LogWarning(e,
+                    "{What} failed after {ElapsedMs} ms on attempt {Attempt} of {Attempts}, retrying in {DelayMs} ms (thread pool: {ThreadCount} threads, minimum {MinThreads}, {QueuedItems} queued)",
+                    what, elapsedMs, attempt + 1, _retryDelays.Count + 1, (long)_retryDelays[attempt].TotalMilliseconds,
+                    ThreadPool.ThreadCount, minThreads, ThreadPool.PendingWorkItemCount);
+            else
+                _logger.LogError(e,
+                    "{What} failed after {ElapsedMs} ms on attempt {Attempt} of {Attempts}, not retried (thread pool: {ThreadCount} threads, minimum {MinThreads}, {QueuedItems} queued)",
+                    what, elapsedMs, attempt + 1, _retryDelays.Count + 1,
+                    ThreadPool.ThreadCount, minThreads, ThreadPool.PendingWorkItemCount);
+        });
+        return retry;
     }
 
     // A statement runs inside the connection's transaction even if the caller did not pass the transaction along.
