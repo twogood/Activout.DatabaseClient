@@ -30,6 +30,16 @@ internal static class RetryPolicy
         };
     }
 
+    /// <summary>Whether the failure is the connection or the server failing, rather than the statement.</summary>
+    /// <param name="exception">The failure.</param>
+    /// <param name="opened">Whether the connection was open.</param>
+    public static bool IsInterruption(Exception exception, bool opened) => exception switch
+    {
+        LibSQLConnectionException => true,
+        LibSQLHttpException e => opened && e.StatusCode == MisdirectedRequest,
+        _ => false,
+    };
+
     /// <summary>
     /// Whether the text is one SELECT. Deliberately narrow: WITH can introduce a write, and a semicolon anywhere but
     /// at the end may separate statements.

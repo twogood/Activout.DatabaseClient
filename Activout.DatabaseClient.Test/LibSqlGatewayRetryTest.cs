@@ -8,6 +8,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Activout.DatabaseClient.LibSql;
+using Microsoft.Extensions.Logging;
 using Nelknet.LibSQL.Data;
 using Nelknet.LibSQL.Data.Exceptions;
 using Nelknet.LibSQL.Data.Http;
@@ -66,10 +67,24 @@ public sealed class LibSqlGatewayRetryTest : IDisposable
     private static HttpResponseMessage Unavailable() => Status(503);
     private static HttpResponseMessage Lost() => throw new HttpRequestException("connection reset");
 
+    private readonly RecordingLogger _log = new();
+
+    private sealed class RecordingLogger : ILogger
+    {
+        public List<(LogLevel Level, string Message, Exception? Exception)> Entries { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) => Entries.Add((logLevel, formatter(state, exception), exception));
+
+        public string[] At(LogLevel level) => Entries.Where(e => e.Level == level).Select(e => e.Message).ToArray();
+    }
+
     private LibSqlGateway Gateway(params Func<HttpResponseMessage>[] replies)
     {
         foreach (var reply in replies) _server.Replies.Enqueue(reply);
-        return new LibSqlGateway(_connection, TwoRetries);
+        return new LibSqlGateway(_connection, TwoRetries, _log);
     }
 
     private static SqlStatement Statement(string sql) => new() { Sql = sql, EffectiveType = typeof(long) };
@@ -177,5 +192,61 @@ public sealed class LibSqlGatewayRetryTest : IDisposable
         var gateway = new LibSqlGateway(_connection, []);
         await Assert.ThrowsAsync<LibSQLConnectionException>(() => gateway.ExecuteAsync(Statement(Update)));
         Assert.Single(_server.Requests);
+    }
+
+    [Fact]
+    public async Task EachFailedOpenIsLoggedWithItsAttempt()
+    {
+        var gateway = Gateway(Lost, Lost, Lost);
+        await Assert.ThrowsAsync<LibSQLConnectionException>(() => gateway.ExecuteAsync(Statement(Update)));
+
+        var warnings = _log.At(LogLevel.Warning);
+        Assert.Equal(2, warnings.Length);
+        Assert.StartsWith("Opening the libSQL connection failed after ", warnings[0]);
+        Assert.Contains("attempt 1 of 3, retrying in 0 ms (thread pool: ", warnings[0]);
+        Assert.Contains("attempt 2 of 3", warnings[1]);
+        Assert.Contains("attempt 3 of 3, not retried", Assert.Single(_log.At(LogLevel.Error)));
+        Assert.All(_log.Entries.Where(e => e.Level >= LogLevel.Warning),
+            e => Assert.IsType<LibSQLConnectionException>(e.Exception));
+    }
+
+    [Fact]
+    public async Task OpeningIsLoggedAtDebugLevel()
+    {
+        await Gateway().ExecuteAsync(Statement(Update));
+        Assert.StartsWith("Opened the libSQL connection in ", Assert.Single(_log.At(LogLevel.Debug)));
+        Assert.DoesNotContain(_log.Entries, e => e.Level >= LogLevel.Warning);
+    }
+
+    [Fact]
+    public async Task LostStatementThatIsNotRepeatedIsLoggedAsAnError()
+    {
+        var gateway = Gateway(Ok, Lost);
+        await Assert.ThrowsAsync<LibSQLConnectionException>(() => gateway.ExecuteAsync(Statement(Update)));
+        Assert.StartsWith("A statement on the libSQL connection failed after ",
+            Assert.Single(_log.At(LogLevel.Error)));
+        Assert.Empty(_log.At(LogLevel.Warning));
+    }
+
+    [Fact]
+    public async Task MisdirectedRequestIsLoggedAsARetry()
+    {
+        await Gateway(Ok, Misdirected).ExecuteAsync(Statement(Update));
+        Assert.Contains("attempt 1 of 3, retrying", Assert.Single(_log.At(LogLevel.Warning)));
+    }
+
+    [Fact]
+    public async Task OtherErrorsAreLeftToTheCaller()
+    {
+        var gateway = Gateway(Ok, Unavailable);
+        await Assert.ThrowsAsync<LibSQLHttpException>(() => gateway.QueryAsync(Statement(Select)));
+        Assert.DoesNotContain(_log.Entries, e => e.Level >= LogLevel.Warning);
+    }
+
+    [Fact]
+    public void FailedOpenForATransactionIsLogged()
+    {
+        using var transaction = Gateway(Lost).BeginTransaction(IsolationLevel.Unspecified);
+        Assert.Contains("attempt 1 of 3, retrying", Assert.Single(_log.At(LogLevel.Warning)));
     }
 }
