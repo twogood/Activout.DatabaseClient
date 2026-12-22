@@ -47,7 +47,10 @@ public sealed class LibSqlGatewayRetryTest : IDisposable
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
-            Requests.Add(await request.Content!.ReadAsStringAsync(ct));
+            var body = await request.Content!.ReadAsStringAsync(ct);
+            // Closing a connection ends its stream in the background; that takes no scripted reply.
+            if (body.Contains("\"type\":\"close\"")) return Ok();
+            Requests.Add(body);
             return Replies.TryDequeue(out var reply) ? reply() : Ok();
         }
     }
